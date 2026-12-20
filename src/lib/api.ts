@@ -759,6 +759,27 @@ export async function updateDangerPasswordApi(
   return { ok: true };
 }
 
+export async function verifyDangerPasswordLocal(password: string): Promise<boolean> {
+  const stored = await ensureDangerHash();
+  return verifyPin(password.trim(), stored);
+}
+
+export async function getLocalSnapshotForCloudUpload(): Promise<{
+  daySheets: DailyCashSheet[];
+  arRecords: ArRecord[];
+  followups: FollowupLog[];
+  collectionLogs: CollectionLog[];
+}> {
+  const db = await ensureLocalDb(false);
+  const arRecords = deriveArFromDaySheets(db.daySheets, db.arRecords);
+  return {
+    daySheets: db.daySheets,
+    arRecords,
+    followups: db.followups,
+    collectionLogs: db.collectionLogs,
+  };
+}
+
 export async function deleteDaySheetApi(
   config: SyncConfig,
   sessionToken: string,

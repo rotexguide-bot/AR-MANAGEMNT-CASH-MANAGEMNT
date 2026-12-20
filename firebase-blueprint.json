@@ -1,0 +1,166 @@
+{
+  "entities": {
+    "AppUser": {
+      "title": "AppUser",
+      "description": "Team member account approved or pending approval by the business Owner.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "emailOrUsername": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "role": { "type": "string", "enum": ["ADMIN", "EDITOR", "VIEWER"] },
+        "status": { "type": "string", "enum": ["ACTIVE", "PENDING", "BLOCKED"] },
+        "lastLogin": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "name", "emailOrUsername", "role", "status", "createdAt", "updatedAt"]
+    },
+    "DailyCashSheet": {
+      "title": "DailyCashSheet",
+      "description": "Date-wise Bhagwati Tiles cash management and receivables register document.",
+      "type": "object",
+      "properties": {
+        "date": { "type": "string", "minLength": 10, "maxLength": 10, "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "openingCash": { "type": "number" },
+        "rows": { "type": "array" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "updatedByUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "updatedByName": { "type": "string", "minLength": 1, "maxLength": 120 }
+      },
+      "required": ["date", "openingCash", "rows", "updatedAt", "updatedByUid", "updatedByName"]
+    },
+    "ArRecord": {
+      "title": "ArRecord",
+      "description": "Accounts Receivable pending or debtor entry derived from daily cash sheets.",
+      "type": "object",
+      "properties": {
+        "arId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "sourceDate": { "type": "string", "minLength": 10, "maxLength": 10, "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "rowId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "partyName": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "voucherNo": { "type": "string", "maxLength": 64 },
+        "type": { "type": "string", "enum": ["Debtor", "Pending"] },
+        "billDate": { "type": "string", "maxLength": 10 },
+        "dueDate": { "type": "string", "maxLength": 10 },
+        "originalAmount": { "type": "number" },
+        "paidAmount": { "type": "number" },
+        "balanceDue": { "type": "number" },
+        "status": { "type": "string", "enum": ["Pending", "Partial", "Settled", "Disputed"] },
+        "phone": { "type": "string", "maxLength": 24 },
+        "nextFollowupDate": { "type": "string", "maxLength": 10 },
+        "notes": { "type": "string", "maxLength": 500 },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "updatedByUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" }
+      },
+      "required": [
+        "arId", "sourceDate", "rowId", "partyName", "voucherNo", "type",
+        "billDate", "dueDate", "originalAmount", "paidAmount", "balanceDue",
+        "status", "phone", "nextFollowupDate", "notes", "updatedAt", "updatedByUid"
+      ]
+    },
+    "FollowupLog": {
+      "title": "FollowupLog",
+      "description": "Call, WhatsApp, or visit follow-up log recorded by staff.",
+      "type": "object",
+      "properties": {
+        "logId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "invoiceId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "partyName": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "date": { "type": "string", "minLength": 10, "maxLength": 10, "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "actionType": { "type": "string", "enum": ["Call", "WhatsApp", "Visit"] },
+        "remark": { "type": "string", "minLength": 1, "maxLength": 600 },
+        "nextDate": { "type": "string", "maxLength": 10 },
+        "loggedBy": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "loggedByUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["logId", "invoiceId", "partyName", "date", "actionType", "remark", "nextDate", "loggedBy", "loggedByUid", "createdAt"]
+    },
+    "CollectionLog": {
+      "title": "CollectionLog",
+      "description": "Payment recovery receipt linking the original bill sheet date and collection date.",
+      "type": "object",
+      "properties": {
+        "collectionId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "arId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "partyName": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "voucherNo": { "type": "string", "maxLength": 64 },
+        "type": { "type": "string", "enum": ["Debtor", "Pending"] },
+        "sourceDate": { "type": "string", "minLength": 10, "maxLength": 10, "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "collectionDate": { "type": "string", "minLength": 10, "maxLength": 10, "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "amount": { "type": "number" },
+        "paymentMode": { "type": "string", "enum": ["Cash", "PhonePe", "UPI", "Bank/NEFT", "Cheque"] },
+        "statusAfter": { "type": "string", "enum": ["Partial", "Settled"] },
+        "balanceAfter": { "type": "number" },
+        "notes": { "type": "string", "maxLength": 500 },
+        "recordedBy": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "recordedByUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "collectionId", "arId", "partyName", "voucherNo", "type", "sourceDate",
+        "collectionDate", "amount", "paymentMode", "statusAfter", "balanceAfter",
+        "notes", "recordedBy", "recordedByUid", "createdAt"
+      ]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Immutable activity and security audit record readable only by Admins.",
+      "type": "object",
+      "properties": {
+        "logId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "timestamp": { "type": "string", "format": "date-time" },
+        "userName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "actorUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "role": { "type": "string", "enum": ["ADMIN", "EDITOR", "VIEWER"] },
+        "action": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "targetModule": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "details": { "type": "string", "maxLength": 600 }
+      },
+      "required": ["logId", "timestamp", "userName", "actorUid", "role", "action", "targetModule", "details"]
+    },
+    "BusinessSettings": {
+      "title": "BusinessSettings",
+      "description": "Shared showroom branding and billing helpline configuration.",
+      "type": "object",
+      "properties": {
+        "businessName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "billingHelpline": { "type": "string", "minLength": 4, "maxLength": 24 },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "updatedByUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" }
+      },
+      "required": ["businessName", "billingHelpline", "updatedAt", "updatedByUid"]
+    }
+  },
+  "firestore": {
+    "/appUsers/{userId}": {
+      "schema": { "$ref": "#/entities/AppUser" },
+      "description": "Owner-controlled team member profiles, roles, and approval statuses."
+    },
+    "/daySheets/{dateId}": {
+      "schema": { "$ref": "#/entities/DailyCashSheet" },
+      "description": "Shared daily cash management sheets keyed by YYYY-MM-DD."
+    },
+    "/arRecords/{arId}": {
+      "schema": { "$ref": "#/entities/ArRecord" },
+      "description": "Shared AR pending and debtor records synced from daily sheets."
+    },
+    "/followups/{logId}": {
+      "schema": { "$ref": "#/entities/FollowupLog" },
+      "description": "Shared follow-up history logs."
+    },
+    "/collections/{collectionId}": {
+      "schema": { "$ref": "#/entities/CollectionLog" },
+      "description": "Shared payment collection receipts."
+    },
+    "/auditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Immutable admin-only audit logs."
+    },
+    "/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/BusinessSettings" },
+      "description": "Shared business settings document (business)."
+    }
+  }
+}

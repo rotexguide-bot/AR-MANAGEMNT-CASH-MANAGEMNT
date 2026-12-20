@@ -223,7 +223,7 @@ export const LoginGate: React.FC<LoginGateProps> = ({
               )}
 
               {(screen === 'login' || screen === 'register') && (
-                <div className="space-y-6">
+                <div className="space-y-5">
                   {/* Segmented toggle */}
                   <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800/80 rounded-lg">
                     <button

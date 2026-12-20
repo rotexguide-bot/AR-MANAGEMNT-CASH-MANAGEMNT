@@ -1,0 +1,362 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ==================== CORE PRIMITIVES ====================
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidDateId(id) {
+      return id is string && id.size() == 10 && id.matches('^\\d{4}-\\d{2}-\\d{2}$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isBootstrappedOwner() {
+      return isVerified() && request.auth.token.email == 'rotexguide@gmail.com';
+    }
+
+    function hasActiveProfile() {
+      return exists(/databases/$(database)/documents/appUsers/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/appUsers/$(request.auth.uid)).data.status == 'ACTIVE';
+    }
+
+    function isAdmin() {
+      return isBootstrappedOwner() || (
+        isVerified() &&
+        exists(/databases/$(database)/documents/appUsers/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/appUsers/$(request.auth.uid)).data.status == 'ACTIVE' &&
+        get(/databases/$(database)/documents/appUsers/$(request.auth.uid)).data.role == 'ADMIN'
+      );
+    }
+
+    function isEditorOrAdmin() {
+      return isBootstrappedOwner() || (
+        isVerified() &&
+        exists(/databases/$(database)/documents/appUsers/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/appUsers/$(request.auth.uid)).data.status == 'ACTIVE' &&
+        get(/databases/$(database)/documents/appUsers/$(request.auth.uid)).data.role in ['ADMIN', 'EDITOR']
+      );
+    }
+
+    function isActiveUser() {
+      return isBootstrappedOwner() || (isVerified() && hasActiveProfile());
+    }
+
+    function optShortStr(data, key, maxLen) {
+      return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    // ==================== VALIDATION BLUEPRINTS ====================
+
+    function isValidAppUser(data) {
+      return data.keys().hasAll(['userId', 'name', 'emailOrUsername', 'role', 'status', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['userId', 'name', 'emailOrUsername', 'role', 'status', 'lastLogin', 'createdAt', 'updatedAt']) &&
+        isValidId(data.userId) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+        data.emailOrUsername is string && data.emailOrUsername.size() >= 3 && data.emailOrUsername.size() <= 160 &&
+        data.role in ['ADMIN', 'EDITOR', 'VIEWER'] &&
+        data.status in ['ACTIVE', 'PENDING', 'BLOCKED'] &&
+        optShortStr(data, 'lastLogin', 40) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidDaySheet(data) {
+      return data.keys().hasAll(['date', 'openingCash', 'rows', 'updatedAt', 'updatedByUid', 'updatedByName']) &&
+        data.keys().hasOnly(['date', 'openingCash', 'rows', 'updatedAt', 'updatedByUid', 'updatedByName']) &&
+        isValidDateId(data.date) &&
+        data.openingCash is number &&
+        data.rows is list && data.rows.size() <= 200 &&
+        (data.rows.size() == 0 || data.rows[0] is map) &&
+        data.updatedAt is timestamp &&
+        isValidId(data.updatedByUid) &&
+        data.updatedByName is string && data.updatedByName.size() >= 1 && data.updatedByName.size() <= 120;
+    }
+
+    function isValidArRecord(data) {
+      return data.keys().hasAll([
+          'arId', 'sourceDate', 'rowId', 'partyName', 'voucherNo', 'type',
+          'billDate', 'dueDate', 'originalAmount', 'paidAmount', 'balanceDue',
+          'status', 'phone', 'nextFollowupDate', 'notes', 'updatedAt', 'updatedByUid'
+        ]) &&
+        data.keys().hasOnly([
+          'arId', 'sourceDate', 'rowId', 'partyName', 'voucherNo', 'type',
+          'billDate', 'dueDate', 'originalAmount', 'paidAmount', 'balanceDue',
+          'status', 'phone', 'nextFollowupDate', 'notes', 'updatedAt', 'updatedByUid'
+        ]) &&
+        isValidId(data.arId) &&
+        isValidDateId(data.sourceDate) &&
+        data.rowId is string && data.rowId.size() >= 1 && data.rowId.size() <= 128 &&
+        data.partyName is string && data.partyName.size() >= 1 && data.partyName.size() <= 160 &&
+        data.voucherNo is string && data.voucherNo.size() <= 64 &&
+        data.type in ['Debtor', 'Pending'] &&
+        data.billDate is string && data.billDate.size() <= 10 &&
+        data.dueDate is string && data.dueDate.size() <= 10 &&
+        data.originalAmount is number && data.originalAmount >= 0 &&
+        data.paidAmount is number && data.paidAmount >= 0 &&
+        data.balanceDue is number && data.balanceDue >= 0 &&
+        data.status in ['Pending', 'Partial', 'Settled', 'Disputed'] &&
+        data.phone is string && data.phone.size() <= 24 &&
+        data.nextFollowupDate is string && data.nextFollowupDate.size() <= 10 &&
+        data.notes is string && data.notes.size() <= 500 &&
+        data.updatedAt is timestamp &&
+        isValidId(data.updatedByUid);
+    }
+
+    function isValidFollowupLog(data) {
+      return data.keys().hasAll([
+          'logId', 'invoiceId', 'partyName', 'date', 'actionType',
+          'remark', 'nextDate', 'loggedBy', 'loggedByUid', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'logId', 'invoiceId', 'partyName', 'date', 'actionType',
+          'remark', 'nextDate', 'loggedBy', 'loggedByUid', 'createdAt'
+        ]) &&
+        isValidId(data.logId) &&
+        data.invoiceId is string && data.invoiceId.size() >= 1 && data.invoiceId.size() <= 128 &&
+        data.partyName is string && data.partyName.size() >= 1 && data.partyName.size() <= 160 &&
+        isValidDateId(data.date) &&
+        data.actionType in ['Call', 'WhatsApp', 'Visit'] &&
+        data.remark is string && data.remark.size() >= 1 && data.remark.size() <= 600 &&
+        data.nextDate is string && data.nextDate.size() <= 10 &&
+        data.loggedBy is string && data.loggedBy.size() >= 1 && data.loggedBy.size() <= 120 &&
+        isValidId(data.loggedByUid) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidCollectionLog(data) {
+      return data.keys().hasAll([
+          'collectionId', 'arId', 'partyName', 'voucherNo', 'type', 'sourceDate',
+          'collectionDate', 'amount', 'paymentMode', 'statusAfter', 'balanceAfter',
+          'notes', 'recordedBy', 'recordedByUid', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'collectionId', 'arId', 'partyName', 'voucherNo', 'type', 'sourceDate',
+          'collectionDate', 'amount', 'paymentMode', 'statusAfter', 'balanceAfter',
+          'notes', 'recordedBy', 'recordedByUid', 'createdAt'
+        ]) &&
+        isValidId(data.collectionId) &&
+        data.arId is string && data.arId.size() >= 1 && data.arId.size() <= 128 &&
+        data.partyName is string && data.partyName.size() >= 1 && data.partyName.size() <= 160 &&
+        data.voucherNo is string && data.voucherNo.size() <= 64 &&
+        data.type in ['Debtor', 'Pending'] &&
+        isValidDateId(data.sourceDate) &&
+        isValidDateId(data.collectionDate) &&
+        data.amount is number && data.amount > 0 &&
+        data.paymentMode in ['Cash', 'PhonePe', 'UPI', 'Bank/NEFT', 'Cheque'] &&
+        data.statusAfter in ['Partial', 'Settled'] &&
+        data.balanceAfter is number && data.balanceAfter >= 0 &&
+        data.notes is string && data.notes.size() <= 500 &&
+        data.recordedBy is string && data.recordedBy.size() >= 1 && data.recordedBy.size() <= 120 &&
+        isValidId(data.recordedByUid) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasAll([
+          'logId', 'timestamp', 'userName', 'actorUid', 'role',
+          'action', 'targetModule', 'details'
+        ]) &&
+        data.keys().hasOnly([
+          'logId', 'timestamp', 'userName', 'actorUid', 'role',
+          'action', 'targetModule', 'details'
+        ]) &&
+        isValidId(data.logId) &&
+        data.timestamp is timestamp &&
+        data.userName is string && data.userName.size() >= 1 && data.userName.size() <= 120 &&
+        isValidId(data.actorUid) &&
+        data.role in ['ADMIN', 'EDITOR', 'VIEWER'] &&
+        data.action is string && data.action.size() >= 1 && data.action.size() <= 80 &&
+        data.targetModule is string && data.targetModule.size() >= 1 && data.targetModule.size() <= 80 &&
+        data.details is string && data.details.size() <= 600;
+    }
+
+    function isValidBusinessSettings(data) {
+      return data.keys().hasAll(['businessName', 'billingHelpline', 'updatedAt', 'updatedByUid']) &&
+        data.keys().hasOnly(['businessName', 'billingHelpline', 'updatedAt', 'updatedByUid']) &&
+        data.businessName is string && data.businessName.size() >= 1 && data.businessName.size() <= 120 &&
+        data.billingHelpline is string && data.billingHelpline.size() >= 4 && data.billingHelpline.size() <= 24 &&
+        data.updatedAt is timestamp &&
+        isValidId(data.updatedByUid);
+    }
+
+    // ==================== COLLECTION RULES ====================
+
+    // 1. App Users (PII Protected — own profile or Admin only)
+    match /appUsers/{userId} {
+      allow get: if isVerified() && isValidId(userId) && (userId == request.auth.uid || isAdmin());
+      allow list: if isAdmin();
+
+      allow create: if isVerified() &&
+        isValidId(userId) &&
+        isValidAppUser(incoming()) &&
+        userId == request.auth.uid &&
+        incoming().userId == request.auth.uid &&
+        incoming().emailOrUsername == request.auth.token.email &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (
+          (isBootstrappedOwner() && incoming().role == 'ADMIN' && incoming().status == 'ACTIVE') ||
+          (!isBootstrappedOwner() && incoming().role == 'VIEWER' && incoming().status == 'PENDING')
+        );
+
+      allow update: if isVerified() &&
+        isValidId(userId) &&
+        isValidAppUser(incoming()) &&
+        incoming().userId == existing().userId &&
+        incoming().emailOrUsername == existing().emailOrUsername &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'status', 'name', 'lastLogin', 'updatedAt'])) ||
+          (userId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['lastLogin', 'updatedAt']))
+        );
+
+      allow delete: if isVerified() && isValidId(userId) && userId != request.auth.uid && isAdmin();
+    }
+
+    // 2. Daily Cash Management Sheets
+    match /daySheets/{dateId} {
+      allow get: if isVerified() && isValidDateId(dateId) && isActiveUser();
+      allow list: if isActiveUser() && resource.data.date is string;
+
+      allow create: if isVerified() &&
+        isValidDateId(dateId) &&
+        isValidDaySheet(incoming()) &&
+        incoming().date == dateId &&
+        incoming().updatedByUid == request.auth.uid &&
+        incoming().updatedAt == request.time &&
+        isEditorOrAdmin();
+
+      allow update: if isVerified() &&
+        isValidDateId(dateId) &&
+        isValidDaySheet(incoming()) &&
+        incoming().date == existing().date &&
+        incoming().updatedByUid == request.auth.uid &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['openingCash', 'rows', 'updatedAt', 'updatedByUid', 'updatedByName']) &&
+        isEditorOrAdmin();
+
+      allow delete: if isVerified() && isValidDateId(dateId) && isAdmin();
+    }
+
+    // 3. AR Pending & Debtors Records
+    match /arRecords/{arId} {
+      allow get: if isVerified() && isValidId(arId) && isActiveUser();
+      allow list: if isActiveUser() && resource.data.sourceDate is string;
+
+      allow create: if isVerified() &&
+        isValidId(arId) &&
+        isValidArRecord(incoming()) &&
+        incoming().arId == arId &&
+        incoming().updatedByUid == request.auth.uid &&
+        incoming().updatedAt == request.time &&
+        isEditorOrAdmin();
+
+      allow update: if isVerified() &&
+        isValidId(arId) &&
+        isValidArRecord(incoming()) &&
+        incoming().arId == existing().arId &&
+        incoming().sourceDate == existing().sourceDate &&
+        incoming().rowId == existing().rowId &&
+        incoming().updatedByUid == request.auth.uid &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'partyName', 'voucherNo', 'type', 'billDate', 'dueDate',
+          'originalAmount', 'paidAmount', 'balanceDue', 'status',
+          'phone', 'nextFollowupDate', 'notes', 'updatedAt', 'updatedByUid'
+        ]) &&
+        isEditorOrAdmin();
+
+      allow delete: if isVerified() && isValidId(arId) && isAdmin();
+    }
+
+    // 4. Follow-Up Logs (Append-only for Editors/Admins)
+    match /followups/{logId} {
+      allow get: if isVerified() && isValidId(logId) && isActiveUser();
+      allow list: if isActiveUser() && resource.data.date is string;
+
+      allow create: if isVerified() &&
+        isValidId(logId) &&
+        isValidFollowupLog(incoming()) &&
+        incoming().logId == logId &&
+        incoming().loggedByUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        isEditorOrAdmin();
+
+      allow update: if false;
+      allow delete: if isVerified() && isValidId(logId) && isAdmin();
+    }
+
+    // 5. Payment Collection Receipts (Append-only for Editors/Admins)
+    match /collections/{collectionId} {
+      allow get: if isVerified() && isValidId(collectionId) && isActiveUser();
+      allow list: if isActiveUser() && resource.data.collectionDate is string;
+
+      allow create: if isVerified() &&
+        isValidId(collectionId) &&
+        isValidCollectionLog(incoming()) &&
+        incoming().collectionId == collectionId &&
+        incoming().recordedByUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        isEditorOrAdmin();
+
+      allow update: if false;
+      allow delete: if isVerified() && isValidId(collectionId) && isAdmin();
+    }
+
+    // 6. Immutable Audit Logs (Admin read, Active User append; no role spoofing)
+    match /auditLogs/{logId} {
+      allow get: if isVerified() && isValidId(logId) && isAdmin();
+      allow list: if isAdmin();
+
+      allow create: if isVerified() &&
+        isValidId(logId) &&
+        isValidAuditLog(incoming()) &&
+        incoming().logId == logId &&
+        incoming().actorUid == request.auth.uid &&
+        incoming().timestamp == request.time &&
+        isActiveUser() &&
+        (isAdmin() || incoming().role != 'ADMIN');
+
+      allow update, delete: if false;
+    }
+
+    // 7. Shared Business Settings (Active read, Admin write)
+    match /settings/{settingId} {
+      allow get: if isVerified() && settingId == 'business' && isActiveUser();
+      allow list: if false;
+
+      allow create, update: if isVerified() &&
+        settingId == 'business' &&
+        isValidBusinessSettings(incoming()) &&
+        incoming().updatedByUid == request.auth.uid &&
+        incoming().updatedAt == request.time &&
+        isAdmin();
+
+      allow delete: if false;
+    }
+  }
+}

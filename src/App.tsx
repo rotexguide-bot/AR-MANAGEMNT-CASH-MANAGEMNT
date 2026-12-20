@@ -547,15 +547,16 @@ export default function App() {
     if (!currentUser) return;
     setSavingSheet(true);
     try {
+      const nextSheets = [sheet, ...daySheets.filter((s) => s.date !== sheet.date)].sort((a, b) =>
+        b.date.localeCompare(a.date)
+      );
+
       const res = await saveDaySheetApi(syncConfig, sessionToken, currentUser, sheet, daySheets, arRecords);
       if (!res.ok || !res.data) {
         if (res.code === 'UNAUTHORIZED') return handleForceLogout(res.error);
         pushToast('error', res.error || 'Save failed.');
         return;
       }
-      const nextSheets = [sheet, ...daySheets.filter((s) => s.date !== sheet.date)].sort((a, b) =>
-        b.date.localeCompare(a.date)
-      );
       setDaySheets(nextSheets);
       setArRecords(res.data.arRecords);
       const nextCfg = { ...syncConfig, lastSyncedAt: res.data.syncedAt };
@@ -570,6 +571,8 @@ export default function App() {
             : `Saved ${formatDisplayDate(sheet.date)} & updated AR Pending list.`
         );
       }
+    } catch {
+      pushToast('error', 'Save failed. Please check your permissions or connection.');
     } finally {
       setSavingSheet(false);
     }
@@ -621,6 +624,7 @@ export default function App() {
     notes: string;
   }) => {
     if (!currentUser) return;
+
     const res = await recordArRecoveryApi(
       syncConfig,
       sessionToken,
@@ -665,14 +669,8 @@ export default function App() {
 
   const handleUpdateArPhone = async (arId: string, phone: string) => {
     if (!currentUser) return;
-    const res = await updateArMetaApi(syncConfig, sessionToken, currentUser, { arId, phone });
-    if (!res.ok) {
-      pushToast('error', res.error || 'Failed to save phone.');
-      return;
-    }
     const targetRec = arRecords.find((r) => r.arId === arId);
     const nextAr = arRecords.map((r) => (r.arId === arId ? { ...r, phone } : r));
-    setArRecords(nextAr);
     let updatedSourceSheet: DailyCashSheet | null = null;
     const nextSheets = daySheets.map((sheet) => {
       if (!targetRec || sheet.date !== targetRec.sourceDate) return sheet;
@@ -690,6 +688,13 @@ export default function App() {
       updatedSourceSheet = updated;
       return updated;
     });
+
+    const res = await updateArMetaApi(syncConfig, sessionToken, currentUser, { arId, phone });
+    if (!res.ok) {
+      pushToast('error', res.error || 'Failed to save phone.');
+      return;
+    }
+    setArRecords(nextAr);
     if (targetRec) {
       setDaySheets(nextSheets);
       if (updatedSourceSheet) {
@@ -1005,7 +1010,7 @@ export default function App() {
 
           <div className="flex items-center gap-2.5 shrink-0">
             <span className="hidden xl:inline text-xs text-slate-500 dark:text-slate-400 whitespace-nowrap">
-              {isGoogleBackupLive ? 'Gmail Backup Live' : isLive ? 'Live Sheet' : 'Local Mode'} ·{' '}
+              {isGoogleBackupLive ? 'Sheet Backup Live' : isLive ? 'Live Google Sheet' : 'Local Mode'} ·{' '}
               <span className="font-mono">
                 {syncConfig.lastSyncedAt ? formatDateTime(syncConfig.lastSyncedAt) : 'Not synced'}
               </span>
@@ -1015,17 +1020,17 @@ export default function App() {
               type="button"
               onClick={() => setSyncModalOpen(true)}
               className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border cursor-pointer whitespace-nowrap shrink-0 transition-colors ${
-                isGoogleBackupLive
+                isGoogleBackupLive || isLive
                   ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20'
                   : 'border-indigo-500/40 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-500/20'
               }`}
             >
-              {isGoogleBackupLive ? (
+              {isGoogleBackupLive || isLive ? (
                 <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0" />
               ) : (
                 <Cloud className="w-3.5 h-3.5 shrink-0" />
               )}
-              {isGoogleBackupLive ? 'Backup Live' : 'Connect Google Sheet'}
+              {isGoogleBackupLive || isLive ? 'Sheet Sync Live' : 'Sheet Sync'}
             </button>
 
             <button

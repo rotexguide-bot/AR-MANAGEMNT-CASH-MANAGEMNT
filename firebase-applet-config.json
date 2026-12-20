@@ -3,6 +3,7 @@
   "appId": "1:1074998692759:web:b918a64fdeac10d46cd2d2",
   "apiKey": "AIzaSyBUYZIzL9xcfjXvqyO0HtDx08ENUHr2bGk",
   "authDomain": "gen-lang-client-0512041227.firebaseapp.com",
+  "firestoreDatabaseId": "ai-studio-fintrackarindia-f3268a81-b433-4dec-984a-d3138d6b1102",
   "storageBucket": "gen-lang-client-0512041227.firebasestorage.app",
   "messagingSenderId": "1074998692759",
   "measurementId": "",
