@@ -6,6 +6,7 @@ import {
   onAuthStateChanged,
   User,
 } from 'firebase/auth';
+import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 
 export const GOOGLE_WORKSPACE_SCOPES = [
@@ -13,8 +14,21 @@ export const GOOGLE_WORKSPACE_SCOPES = [
   'https://www.googleapis.com/auth/drive.file',
 ];
 
-const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
-const auth = getAuth(app);
+export const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
+export const auth = getAuth(app);
+// CRITICAL: Always pass the explicit firestoreDatabaseId from firebase-applet-config.json
+export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+
+async function testFirestoreConnection(): Promise<void> {
+  try {
+    await getDocFromServer(doc(db, 'test', 'connection'));
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('the client is offline')) {
+      console.error('Please check your Firebase configuration (Firestore client is offline).');
+    }
+  }
+}
+void testFirestoreConnection();
 
 const provider = new GoogleAuthProvider();
 for (const scope of GOOGLE_WORKSPACE_SCOPES) {
@@ -24,23 +38,18 @@ provider.setCustomParameters({
   prompt: 'select_account',
 });
 
-// STRICTLY in-memory token cache (never stored in localStorage / sessionStorage)
+// STRICTLY in-memory Google Workspace OAuth token cache (never stored in localStorage / sessionStorage)
 let isSigningIn = false;
 let cachedAccessToken: string | null = null;
 
 export function initGoogleAuth(
-  onAuthSuccess?: (user: User, token: string) => void,
+  onAuthSuccess?: (user: User, token: string | null) => void,
   onAuthFailure?: () => void
 ): () => void {
   return onAuthStateChanged(auth, (user: User | null) => {
     if (user) {
-      if (cachedAccessToken) {
-        onAuthSuccess?.(user, cachedAccessToken);
-      } else if (!isSigningIn) {
-        cachedAccessToken = null;
-        onAuthFailure?.();
-      }
-    } else {
+      onAuthSuccess?.(user, cachedAccessToken);
+    } else if (!isSigningIn) {
       cachedAccessToken = null;
       onAuthFailure?.();
     }

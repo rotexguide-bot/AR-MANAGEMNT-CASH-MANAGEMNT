@@ -3,9 +3,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { User } from 'firebase/auth';
-import { Menu, RefreshCw, Database, Cloud } from 'lucide-react';
+import { Menu, RefreshCw, Database, Cloud, Upload, Loader2 } from 'lucide-react';
 import {
   ActiveTab,
   AgeingBucket,
@@ -14,6 +14,7 @@ import {
   AuditLog,
   CollectionLog,
   DailyCashSheet,
+  DailySheetRow,
   FollowupActionType,
   FollowupLog,
   PaymentMode,
@@ -28,6 +29,7 @@ import {
   deleteMonthSheetsApi,
   deleteUserApi,
   fetchBootstrapApi,
+  getLocalSnapshotForCloudUpload,
   isLiveSheetsEnabled,
   loadSyncConfig,
   logoutApi,
@@ -42,8 +44,30 @@ import {
   updateDangerPasswordApi,
   updateUserRoleApi,
   updateUserStatusApi,
+  verifyDangerPasswordLocal,
   wipeAllDataApi,
 } from './lib/api';
+import {
+  addCloudFollowup,
+  deleteCloudDay,
+  deleteCloudMonth,
+  deleteCloudUser,
+  ensureCloudUserProfile,
+  recordCloudRecovery,
+  saveCloudBusinessSettings,
+  saveCloudDaySheet,
+  subscribeCloudData,
+  updateCloudArMeta,
+  updateCloudUserRole,
+  updateCloudUserStatus,
+  uploadLocalSnapshotToCloud,
+  wipeCloudAll,
+} from './lib/firestoreStore';
+import {
+  createSeedArRecords,
+  createSeedDaySheets,
+  createSeedFollowups,
+} from './lib/seedData';
 import {
   clearGoogleAccessToken,
   googleSignIn,
@@ -65,6 +89,7 @@ import { generateId } from './lib/crypto';
 import {
   DEFAULT_BILLING_HELPLINE,
   computeMonthlySummaries,
+  deriveArFromDaySheets,
   formatDateShort,
   formatDateTime,
   formatDisplayDate,
@@ -183,11 +208,96 @@ export default function App() {
   const [googleBusy, setGoogleBusy] = useState(false);
   const [googleError, setGoogleError] = useState<string | null>(null);
 
+  // Firebase Live Cloud Mode (Free Spark Tier — zero billing card)
+  const [authMode, setAuthMode] = useState<'local' | 'firebase'>('local');
+  const [cloudPendingUser, setCloudPendingUser] = useState<AppUser | null>(null);
+  const [cloudBlocked, setCloudBlocked] = useState(false);
+  const [cloudAuthBusy, setCloudAuthBusy] = useState(false);
+  const [cloudLoaded, setCloudLoaded] = useState(false);
+  const [uploadingCloud, setUploadingCloud] = useState(false);
+
+  const manualLogoutRef = useRef(false);
+  const currentUserRef = useRef<AppUser | null>(null);
+  const selectedDateRef = useRef<string>(selectedDate);
+  const daySheetsRef = useRef<DailyCashSheet[]>(daySheets);
+  const arRecordsRef = useRef<ArRecord[]>(arRecords);
+  const collectionLogsRef = useRef<CollectionLog[]>(collectionLogs);
+  const followupsRef = useRef<FollowupLog[]>(followups);
+  const restoringCloudRef = useRef(false);
+
+  useEffect(() => {
+    currentUserRef.current = currentUser;
+  }, [currentUser]);
+  useEffect(() => {
+    selectedDateRef.current = selectedDate;
+  }, [selectedDate]);
+  useEffect(() => {
+    daySheetsRef.current = daySheets;
+  }, [daySheets]);
+  useEffect(() => {
+    arRecordsRef.current = arRecords;
+  }, [arRecords]);
+  useEffect(() => {
+    collectionLogsRef.current = collectionLogs;
+  }, [collectionLogs]);
+  useEffect(() => {
+    followupsRef.current = followups;
+  }, [followups]);
+
+  const applyCloudProfile = useCallback(
+    async (fbUser: User, isManual = false) => {
+      if (isManual) setCloudAuthBusy(true);
+      try {
+        const profile = await ensureCloudUserProfile(fbUser);
+        if (profile.status === 'BLOCKED') {
+          setCloudBlocked(true);
+          setCloudPendingUser(null);
+          setCurrentUser(null);
+          setAuthMode('local');
+          return 'BLOCKED' as const;
+        }
+        if (profile.status === 'PENDING') {
+          setCloudBlocked(false);
+          setCloudPendingUser(profile);
+          setCurrentUser(null);
+          setAuthMode('local');
+          return 'PENDING' as const;
+        }
+        setCloudBlocked(false);
+        setCloudPendingUser(null);
+        setCloudLoaded(false);
+        setAuthMode('firebase');
+        setCurrentUser(profile);
+        setSessionToken('firebase-session');
+        return 'ACTIVE' as const;
+      } finally {
+        if (isManual) setCloudAuthBusy(false);
+      }
+    },
+    []
+  );
+
   useEffect(() => {
     const unsub = initGoogleAuth(
       (user, token) => {
         setGoogleUser(user);
         setGoogleToken(token);
+        // Auto-restore Live Firebase Cloud session on refresh so saved entries always appear immediately
+        if (
+          !currentUserRef.current &&
+          !manualLogoutRef.current &&
+          !restoringCloudRef.current &&
+          user.emailVerified
+        ) {
+          restoringCloudRef.current = true;
+          void applyCloudProfile(user, false)
+            .catch(() => {
+              // Silent fallback to LoginGate if offline or rules reject
+            })
+            .finally(() => {
+              restoringCloudRef.current = false;
+            });
+        }
       },
       () => {
         setGoogleUser(null);
@@ -195,7 +305,7 @@ export default function App() {
       }
     );
     return unsub;
-  }, []);
+  }, [applyCloudProfile]);
 
   const isLive = isLiveSheetsEnabled(syncConfig);
   const googleConnected = Boolean(googleToken && googleUser);
@@ -268,7 +378,158 @@ export default function App() {
     [handleForceLogout, pushToast, selectedDate]
   );
 
+  // Live Firestore real-time subscription when signed into Firebase Cloud Mode
+  useEffect(() => {
+    if (authMode !== 'firebase' || !currentUser || currentUser.status !== 'ACTIVE') return;
+    setLoading(true);
+    let gotSheets = false;
+    const unsub = subscribeCloudData(currentUser, {
+      onDaySheets: (sheets) => {
+        gotSheets = true;
+        setDaySheets(sheets);
+        setCloudLoaded(true);
+        setLoading(false);
+        if (sheets.length > 0 && !sheets.some((s) => s.date === selectedDateRef.current)) {
+          setSelectedDate(sheets[0].date);
+        }
+        setSyncConfig((prev) => ({ ...prev, lastSyncedAt: new Date().toISOString() }));
+      },
+      onArRecords: (records) => {
+        setArRecords(records);
+      },
+      onFollowups: (logs) => {
+        setFollowups(logs);
+      },
+      onCollections: (logs) => {
+        setCollectionLogs(logs);
+      },
+      onUsers: (list) => {
+        setUsers(list);
+      },
+      onAuditLogs: (logs) => {
+        setAuditLogs(logs);
+      },
+      onBusinessSettings: (s) => {
+        setSyncConfig((prev) => {
+          const next = {
+            ...prev,
+            businessName: s.businessName || prev.businessName,
+            billingHelpline: s.billingHelpline || prev.billingHelpline,
+          };
+          saveSyncConfig(next);
+          return next;
+        });
+      },
+      onError: () => {
+        if (!gotSheets) {
+          setLoading(false);
+          setCloudLoaded(true);
+        }
+        pushToast('error', 'Cloud sync error. Please verify your internet or sign in again.');
+      },
+    });
+    return unsub;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [authMode, currentUser?.userId, currentUser?.role, currentUser?.status]);
+
+  const handleGoogleCloudLogin = async () => {
+    manualLogoutRef.current = false;
+    setCloudAuthBusy(true);
+    setGoogleError(null);
+    try {
+      const { user, accessToken } = await googleSignIn();
+      setGoogleUser(user);
+      setGoogleToken(accessToken);
+      const result = await applyCloudProfile(user, false);
+      if (result === 'ACTIVE') {
+        setActiveTab('register');
+        pushToast('success', `Connected to Live Firebase Cloud as ${user.displayName || user.email}.`);
+      } else if (result === 'PENDING') {
+        pushToast('info', 'Access request sent. Waiting for Owner approval.');
+      } else if (result === 'BLOCKED') {
+        pushToast('error', 'Your account is blocked by the administrator.');
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Google Sign-In failed.';
+      setGoogleError(msg);
+      pushToast('error', msg);
+    } finally {
+      setCloudAuthBusy(false);
+    }
+  };
+
+  const handleRefreshCloudStatus = async () => {
+    if (!googleUser) {
+      pushToast('info', 'Please click Sign in with Google again to check status.');
+      return;
+    }
+    setCloudAuthBusy(true);
+    try {
+      const result = await applyCloudProfile(googleUser, false);
+      if (result === 'ACTIVE') {
+        setActiveTab('register');
+        pushToast('success', 'Approved! Welcome to Live Firebase Cloud.');
+      } else if (result === 'PENDING') {
+        pushToast('info', 'Still waiting for Owner approval.');
+      } else {
+        pushToast('error', 'Account is blocked by the administrator.');
+      }
+    } catch {
+      pushToast('error', 'Could not verify status right now.');
+    } finally {
+      setCloudAuthBusy(false);
+    }
+  };
+
+  const handleClearCloudStatus = () => {
+    manualLogoutRef.current = true;
+    setCloudPendingUser(null);
+    setCloudBlocked(false);
+  };
+
+  const handleUploadLocalToCloud = async () => {
+    if (authMode !== 'firebase' || !currentUser || currentUser.role !== 'ADMIN') return;
+    setUploadingCloud(true);
+    try {
+      const localSnap = await getLocalSnapshotForCloudUpload();
+      const daySheetsToUpload =
+        localSnap.daySheets.length > 0 ? localSnap.daySheets : createSeedDaySheets();
+      const arToUpload =
+        localSnap.daySheets.length > 0
+          ? localSnap.arRecords
+          : createSeedArRecords(daySheetsToUpload);
+      const followupsToUpload =
+        localSnap.daySheets.length > 0 ? localSnap.followups : createSeedFollowups();
+      const collectionsToUpload =
+        localSnap.daySheets.length > 0 ? localSnap.collectionLogs : [];
+
+      await uploadLocalSnapshotToCloud(currentUser, {
+        daySheets: daySheetsToUpload,
+        arRecords: arToUpload,
+        followups: followupsToUpload,
+        collectionLogs: collectionsToUpload,
+        businessName: syncConfig.businessName,
+        billingHelpline: syncConfig.billingHelpline || DEFAULT_BILLING_HELPLINE,
+      });
+      if (daySheetsToUpload.length > 0) {
+        setSelectedDate(daySheetsToUpload[0].date);
+      }
+      pushToast(
+        'success',
+        `Uploaded ${daySheetsToUpload.length} daily sheet(s) & ${arToUpload.length} AR records to Live Firebase Cloud!`
+      );
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : 'Cloud upload failed.');
+    } finally {
+      setUploadingCloud(false);
+    }
+  };
+
   const handleAuthenticated = async (user: AppUser, token: string) => {
+    manualLogoutRef.current = false;
+    setAuthMode('local');
+    setCloudPendingUser(null);
+    setCloudBlocked(false);
     setCurrentUser(user);
     setSessionToken(token);
     setActiveTab('register');
@@ -277,16 +538,42 @@ export default function App() {
   };
 
   const handleLogout = async () => {
-    await logoutApi(syncConfig, sessionToken);
+    manualLogoutRef.current = true;
+    if (authMode === 'firebase') {
+      try {
+        await googleSignOut();
+      } catch {
+        // Ignore signout error
+      }
+      setGoogleUser(null);
+      setGoogleToken(null);
+      setAuthMode('local');
+      setCloudPendingUser(null);
+      setCloudBlocked(false);
+      setCloudLoaded(false);
+    } else {
+      await logoutApi(syncConfig, sessionToken);
+    }
     handleForceLogout();
     pushToast('info', 'Signed out.');
   };
 
-  const handleSaveConfig = (next: SyncConfig) => {
+  const handleSaveConfig = async (next: SyncConfig) => {
     const modeChanged = isLiveSheetsEnabled(next) !== isLiveSheetsEnabled(syncConfig);
     setSyncConfig(next);
     saveSyncConfig(next);
-    if (modeChanged && currentUser) {
+    if (authMode === 'firebase' && currentUser?.role === 'ADMIN') {
+      try {
+        await saveCloudBusinessSettings(
+          currentUser,
+          next.businessName,
+          next.billingHelpline || DEFAULT_BILLING_HELPLINE
+        );
+      } catch {
+        // Non-fatal
+      }
+    }
+    if (modeChanged && currentUser && authMode !== 'firebase') {
       handleForceLogout('Database source changed. Please sign in again.');
     } else {
       pushToast('success', 'Sync settings saved.');
@@ -488,7 +775,16 @@ export default function App() {
     setGoogleError(null);
     try {
       const snap = await restoreFromGoogleSheetBackup(googleToken, syncConfig.googleSpreadsheetId);
-      if (currentUser) {
+      if (authMode === 'firebase' && currentUser?.role === 'ADMIN') {
+        await uploadLocalSnapshotToCloud(currentUser, {
+          daySheets: snap.daySheets,
+          arRecords: snap.arRecords,
+          followups: snap.followups,
+          collectionLogs: snap.collectionLogs || [],
+          businessName: syncConfig.businessName,
+          billingHelpline: syncConfig.billingHelpline || DEFAULT_BILLING_HELPLINE,
+        });
+      } else if (currentUser) {
         await replaceLocalBackupSnapshot(currentUser, {
           daySheets: snap.daySheets,
           arRecords: snap.arRecords,
@@ -547,21 +843,46 @@ export default function App() {
     if (!currentUser) return;
     setSavingSheet(true);
     try {
-      const nextSheets = [sheet, ...daySheets.filter((s) => s.date !== sheet.date)].sort((a, b) =>
-        b.date.localeCompare(a.date)
+      const currentSheets = daySheetsRef.current;
+      const currentAr = arRecordsRef.current;
+      const nextSheets = [sheet, ...currentSheets.filter((s) => s.date !== sheet.date)].sort(
+        (a, b) => b.date.localeCompare(a.date)
       );
 
-      const res = await saveDaySheetApi(syncConfig, sessionToken, currentUser, sheet, daySheets, arRecords);
+      if (authMode === 'firebase') {
+        const derivedAr = deriveArFromDaySheets(nextSheets, currentAr);
+        const prevArIdsForSheet = currentAr
+          .filter((r) => r.sourceDate === sheet.date)
+          .map((r) => r.arId);
+        await saveCloudDaySheet(currentUser, sheet, derivedAr, prevArIdsForSheet);
+        daySheetsRef.current = nextSheets;
+        arRecordsRef.current = derivedAr;
+        setDaySheets(nextSheets);
+        setArRecords(derivedAr);
+        persistGoogleConfig({ lastSyncedAt: new Date().toISOString() });
+        const syncedGoogle = await autoSyncDayToGoogle(sheet, nextSheets, derivedAr);
+        if (showToast) {
+          pushToast(
+            'success',
+            syncedGoogle
+              ? `Saved to Live Cloud & Google Sheet (DAY_${sheet.date}).`
+              : `Saved ${formatDisplayDate(sheet.date)} to Live Firebase Cloud.`
+          );
+        }
+        return;
+      }
+
+      const res = await saveDaySheetApi(syncConfig, sessionToken, currentUser, sheet, currentSheets, currentAr);
       if (!res.ok || !res.data) {
         if (res.code === 'UNAUTHORIZED') return handleForceLogout(res.error);
         pushToast('error', res.error || 'Save failed.');
         return;
       }
+      daySheetsRef.current = nextSheets;
+      arRecordsRef.current = res.data.arRecords;
       setDaySheets(nextSheets);
       setArRecords(res.data.arRecords);
-      const nextCfg = { ...syncConfig, lastSyncedAt: res.data.syncedAt };
-      setSyncConfig(nextCfg);
-      saveSyncConfig(nextCfg);
+      persistGoogleConfig({ lastSyncedAt: res.data.syncedAt });
       const syncedGoogle = await autoSyncDayToGoogle(sheet, nextSheets, res.data.arRecords);
       if (showToast) {
         pushToast(
@@ -625,6 +946,160 @@ export default function App() {
   }) => {
     if (!currentUser) return;
 
+    if (authMode === 'firebase') {
+      try {
+        const currentSheets = daySheetsRef.current;
+        const currentAr = arRecordsRef.current;
+        const currentLogs = collectionLogsRef.current;
+        const target = payload.arRecord;
+        const nextPaid = Math.min(target.originalAmount, Number(target.paidAmount || 0) + payload.amount);
+        const nextBal = Math.max(0, target.originalAmount - nextPaid);
+        const nextStatus: ArRecord['status'] = nextBal === 0 ? 'Settled' : 'Partial';
+        const updatedAr: ArRecord = {
+          ...target,
+          paidAmount: nextPaid,
+          balanceDue: nextBal,
+          status: nextStatus,
+          notes: payload.notes ? `${target.notes ? `${target.notes} | ` : ''}${payload.notes}` : target.notes,
+          updatedAt: new Date().toISOString(),
+        };
+
+        const recoveryRow: DailySheetRow = {
+          rowId: generateId('R'),
+          sno: 1,
+          particulars: `${target.partyName} (AR RECOVERY${target.voucherNo ? ` · #${target.voucherNo}` : ''})`,
+          voucherNo: target.voucherNo,
+          category: 'AR Recovery',
+          cashIn: payload.paymentMode === 'Cash' ? payload.amount : 0,
+          cashOut: 0,
+          phonePe: payload.paymentMode === 'Cash' ? 0 : payload.amount,
+          debtors: 0,
+          pending: 0,
+          statusAction: nextStatus === 'Settled' ? 'FULLY COLLECTED' : 'PARTIAL COLLECTED',
+          mobileNo: target.phone || '',
+          remarks: `Bill dt ${formatDisplayDate(target.sourceDate)} · ${payload.paymentMode}${payload.notes ? ` · ${payload.notes}` : ''}`,
+          highlight: 'green',
+        };
+
+        const existingRecoverySheet = currentSheets.find((s) => s.date === payload.date);
+        const recoveryRows = existingRecoverySheet
+          ? [...existingRecoverySheet.rows, { ...recoveryRow, sno: existingRecoverySheet.rows.length + 1 }]
+          : [recoveryRow];
+        const recoveryDaySheet: DailyCashSheet = {
+          date: payload.date,
+          openingCash: existingRecoverySheet?.openingCash || 0,
+          rows: recoveryRows,
+          updatedAt: new Date().toISOString(),
+        };
+
+        let updatedSourceSheet: DailyCashSheet | undefined;
+        const sourceSheetRaw =
+          target.sourceDate === payload.date
+            ? recoveryDaySheet
+            : currentSheets.find((s) => s.date === target.sourceDate);
+        if (sourceSheetRaw) {
+          updatedSourceSheet = {
+            ...sourceSheetRaw,
+            rows: sourceSheetRaw.rows.map((row, idx) => {
+              const matches =
+                row.rowId === target.rowId ||
+                String(idx + 1) === target.rowId ||
+                String(row.sno) === target.rowId;
+              if (!matches) return row;
+              const prevCollected = Number(row.collectedAmount || 0);
+              const totalCollected = Math.min(target.originalAmount, prevCollected + payload.amount);
+              const colStatus: DailySheetRow['collectionStatus'] = nextBal === 0 ? 'Settled' : 'Partial';
+              const colLabel = nextBal === 0 ? 'RECEIVED' : 'PARTIAL';
+              return {
+                ...row,
+                collectionStatus: colStatus,
+                collectedAmount: totalCollected,
+                collectedDate: payload.date,
+                collectedMode: payload.paymentMode,
+                statusAction: `${colLabel} on ${formatDisplayDate(payload.date)}`,
+                highlight: nextBal === 0 ? 'green' : 'amber',
+              };
+            }),
+            updatedAt: new Date().toISOString(),
+          };
+        }
+
+        const effectiveRecoverySheet =
+          updatedSourceSheet && updatedSourceSheet.date === payload.date
+            ? updatedSourceSheet
+            : recoveryDaySheet;
+
+        const collectionLog: CollectionLog = {
+          collectionId: generateId('COL'),
+          arId: target.arId,
+          partyName: target.partyName,
+          voucherNo: target.voucherNo,
+          type: target.type,
+          sourceDate: target.sourceDate,
+          collectionDate: payload.date,
+          amount: payload.amount,
+          paymentMode: payload.paymentMode,
+          statusAfter: nextBal === 0 ? 'Settled' : 'Partial',
+          balanceAfter: nextBal,
+          notes: payload.notes,
+          recordedBy: currentUser.name,
+          createdAt: new Date().toISOString(),
+        };
+
+        await recordCloudRecovery(currentUser, {
+          recoverySheet: effectiveRecoverySheet,
+          sourceSheet:
+            updatedSourceSheet && updatedSourceSheet.date !== payload.date
+              ? updatedSourceSheet
+              : undefined,
+          updatedAr,
+          collectionLog,
+        });
+
+        const mergedSheets = [
+          effectiveRecoverySheet,
+          ...(updatedSourceSheet && updatedSourceSheet.date !== payload.date ? [updatedSourceSheet] : []),
+          ...currentSheets.filter(
+            (s) => s.date !== effectiveRecoverySheet.date && s.date !== updatedSourceSheet?.date
+          ),
+        ].sort((a, b) => b.date.localeCompare(a.date));
+        const nextAr = currentAr.map((r) => (r.arId === updatedAr.arId ? updatedAr : r));
+        const nextLogs = [collectionLog, ...currentLogs];
+
+        setDaySheets(mergedSheets);
+        setArRecords(nextAr);
+        setCollectionLogs(nextLogs);
+        setCollectRecord(null);
+
+        if (googleToken && syncConfig.googleSpreadsheetId && syncConfig.autoSync) {
+          try {
+            const sRes = await syncRecoveryToGoogleSheetBackup(
+              googleToken,
+              syncConfig.googleSpreadsheetId,
+              syncConfig.businessName,
+              {
+                recoverySheet: effectiveRecoverySheet,
+                sourceSheet: updatedSourceSheet,
+                allDaySheets: mergedSheets,
+                arRecords: nextAr,
+                collectionLogs: nextLogs,
+              }
+            );
+            persistGoogleConfig({ lastSyncedAt: sRes.syncedAt });
+          } catch (err) {
+            handleGoogleApiError(err, 'Recovery saved in Cloud, but Google Sheets auto-sync failed.');
+          }
+        }
+        pushToast(
+          'success',
+          `Collected ${formatINRDec(payload.amount)} via ${payload.paymentMode} on ${formatDisplayDate(payload.date)} & synced to Live Cloud.`
+        );
+      } catch (err) {
+        pushToast('error', err instanceof Error ? err.message : 'Could not record recovery in Cloud.');
+      }
+      return;
+    }
+
     const res = await recordArRecoveryApi(
       syncConfig,
       sessionToken,
@@ -671,7 +1146,7 @@ export default function App() {
     if (!currentUser) return;
     const targetRec = arRecords.find((r) => r.arId === arId);
     const nextAr = arRecords.map((r) => (r.arId === arId ? { ...r, phone } : r));
-    let updatedSourceSheet: DailyCashSheet | null = null;
+    let updatedSourceSheet: DailyCashSheet | undefined;
     const nextSheets = daySheets.map((sheet) => {
       if (!targetRec || sheet.date !== targetRec.sourceDate) return sheet;
       const updated: DailyCashSheet = {
@@ -688,6 +1163,22 @@ export default function App() {
       updatedSourceSheet = updated;
       return updated;
     });
+
+    if (authMode === 'firebase') {
+      if (!targetRec) return;
+      try {
+        await updateCloudArMeta(currentUser, { ...targetRec, phone }, updatedSourceSheet);
+        setArRecords(nextAr);
+        if (updatedSourceSheet) {
+          setDaySheets(nextSheets);
+          await autoSyncDayToGoogle(updatedSourceSheet, nextSheets, nextAr);
+        }
+        pushToast('success', phone ? 'Mobile / WhatsApp number saved to Live Cloud.' : 'Mobile number cleared.');
+      } catch (err) {
+        pushToast('error', err instanceof Error ? err.message : 'Failed to save phone.');
+      }
+      return;
+    }
 
     const res = await updateArMetaApi(syncConfig, sessionToken, currentUser, { arId, phone });
     if (!res.ok) {
@@ -713,6 +1204,50 @@ export default function App() {
     nextDate: string;
   }) => {
     if (!currentUser) return;
+    if (authMode === 'firebase') {
+      try {
+        const log: FollowupLog = {
+          logId: generateId('FLW'),
+          invoiceId: payload.invoiceId,
+          partyName: payload.partyName,
+          date: payload.date,
+          actionType: payload.actionType,
+          remark: payload.remark,
+          nextDate: payload.nextDate,
+          loggedBy: currentUser.name,
+        };
+        const targetAr = arRecords.find((r) => r.arId === payload.invoiceId);
+        const updatedAr =
+          targetAr && payload.nextDate
+            ? { ...targetAr, nextFollowupDate: payload.nextDate }
+            : undefined;
+        await addCloudFollowup(currentUser, log, updatedAr);
+        const nextFollowups = [log, ...followups];
+        setFollowups(nextFollowups);
+        const nextAr = updatedAr
+          ? arRecords.map((r) => (r.arId === updatedAr.arId ? updatedAr : r))
+          : arRecords;
+        if (updatedAr) setArRecords(nextAr);
+        if (googleToken && syncConfig.googleSpreadsheetId && syncConfig.autoSync) {
+          try {
+            const sRes = await syncFollowupsAndArToBackup(
+              googleToken,
+              syncConfig.googleSpreadsheetId,
+              nextAr,
+              nextFollowups
+            );
+            persistGoogleConfig({ lastSyncedAt: sRes.syncedAt });
+          } catch (err) {
+            handleGoogleApiError(err, 'Follow-up saved in Cloud, Google Sheet sync failed.');
+          }
+        }
+        pushToast('success', `Follow-up logged for ${payload.partyName}.`);
+      } catch (err) {
+        pushToast('error', err instanceof Error ? err.message : 'Failed to log follow-up.');
+      }
+      return;
+    }
+
     const res = await addFollowupApi(syncConfig, sessionToken, currentUser, payload);
     if (!res.ok || !res.data) {
       pushToast('error', res.error || 'Failed to log follow-up.');
@@ -746,6 +1281,30 @@ export default function App() {
 
   const handleDeleteDay = async (date: string, dangerPassword: string): Promise<boolean> => {
     if (!currentUser) return false;
+    if (authMode === 'firebase') {
+      const ok = await verifyDangerPasswordLocal(dangerPassword);
+      if (!ok) {
+        pushToast('error', 'Incorrect Danger Zone password.');
+        return false;
+      }
+      const arIds = arRecords.filter((r) => r.sourceDate === date).map((r) => r.arId);
+      try {
+        await deleteCloudDay(currentUser, date, arIds);
+        if (googleToken && syncConfig.googleSpreadsheetId) {
+          const monthKey = date.slice(0, 7);
+          const remainingInMonth = daySheets.filter((s) => s.date !== date && s.date.startsWith(monthKey));
+          const tabsToDelete = [`DAY_${date}`];
+          if (remainingInMonth.length === 0) tabsToDelete.push(`MONTH_${monthKey}`);
+          await deleteBackupTabs(googleToken, syncConfig.googleSpreadsheetId, tabsToDelete);
+        }
+        pushToast('success', `Deleted DAY_${date} sheet from Live Cloud.`);
+        return true;
+      } catch (err) {
+        pushToast('error', err instanceof Error ? err.message : 'Deletion failed.');
+        return false;
+      }
+    }
+
     const res = await deleteDaySheetApi(syncConfig, sessionToken, currentUser, date, dangerPassword);
     if (!res.ok) {
       pushToast('error', res.error || 'Deletion blocked.');
@@ -777,6 +1336,28 @@ export default function App() {
 
   const handleDeleteMonth = async (monthKey: string, dangerPassword: string): Promise<boolean> => {
     if (!currentUser) return false;
+    if (authMode === 'firebase') {
+      const ok = await verifyDangerPasswordLocal(dangerPassword);
+      if (!ok) {
+        pushToast('error', 'Incorrect Danger Zone password.');
+        return false;
+      }
+      const dates = daySheets.filter((s) => s.date.startsWith(monthKey)).map((s) => s.date);
+      const arIds = arRecords.filter((r) => r.sourceDate.startsWith(monthKey)).map((r) => r.arId);
+      try {
+        await deleteCloudMonth(currentUser, monthKey, dates, arIds);
+        if (googleToken && syncConfig.googleSpreadsheetId) {
+          const tabsToDelete = [...dates.map((d) => `DAY_${d}`), `MONTH_${monthKey}`];
+          await deleteBackupTabs(googleToken, syncConfig.googleSpreadsheetId, tabsToDelete);
+        }
+        pushToast('success', `Deleted all sheets for MONTH_${monthKey} from Live Cloud.`);
+        return true;
+      } catch (err) {
+        pushToast('error', err instanceof Error ? err.message : 'Deletion failed.');
+        return false;
+      }
+    }
+
     const res = await deleteMonthSheetsApi(syncConfig, sessionToken, currentUser, monthKey, dangerPassword);
     if (!res.ok) {
       pushToast('error', res.error || 'Deletion blocked.');
@@ -808,6 +1389,39 @@ export default function App() {
 
   const handleWipeAll = async (dangerPassword: string, confirmText: string): Promise<boolean> => {
     if (!currentUser) return false;
+    if (authMode === 'firebase') {
+      const ok = await verifyDangerPasswordLocal(dangerPassword);
+      if (!ok) {
+        pushToast('error', 'Incorrect Danger Zone password.');
+        return false;
+      }
+      if (confirmText.trim().toUpperCase() !== 'DELETE ALL') {
+        pushToast('error', 'Type DELETE ALL to confirm.');
+        return false;
+      }
+      try {
+        await wipeCloudAll(currentUser, {
+          dayDates: daySheets.map((s) => s.date),
+          arIds: arRecords.map((r) => r.arId),
+          followupIds: followups.map((f) => f.logId),
+          collectionIds: collectionLogs.map((c) => c.collectionId),
+        });
+        if (googleToken && syncConfig.googleSpreadsheetId) {
+          const months = Array.from(new Set(daySheets.map((s) => s.date.slice(0, 7))));
+          const tabsToDelete = [...daySheets.map((s) => `DAY_${s.date}`), ...months.map((m) => `MONTH_${m}`)];
+          if (tabsToDelete.length > 0) {
+            await deleteBackupTabs(googleToken, syncConfig.googleSpreadsheetId, tabsToDelete);
+          }
+          await syncFollowupsAndArToBackup(googleToken, syncConfig.googleSpreadsheetId, [], []);
+        }
+        pushToast('success', 'All Live Cloud cash, month, follow-up & AR records wiped.');
+        return true;
+      } catch (err) {
+        pushToast('error', err instanceof Error ? err.message : 'Wipe failed.');
+        return false;
+      }
+    }
+
     const res = await wipeAllDataApi(syncConfig, sessionToken, currentUser, dangerPassword, confirmText);
     if (!res.ok) {
       pushToast('error', res.error || 'Wipe blocked.');
@@ -852,6 +1466,26 @@ export default function App() {
 
   const handleRestoreSample = async () => {
     if (!currentUser) return;
+    if (authMode === 'firebase') {
+      try {
+        const seedSheets = createSeedDaySheets();
+        const seedAr = createSeedArRecords(seedSheets);
+        const seedFollowups = createSeedFollowups();
+        await uploadLocalSnapshotToCloud(currentUser, {
+          daySheets: seedSheets,
+          arRecords: seedAr,
+          followups: seedFollowups,
+          collectionLogs: [],
+          businessName: syncConfig.businessName,
+          billingHelpline: syncConfig.billingHelpline || DEFAULT_BILLING_HELPLINE,
+        });
+        setSelectedDate('2026-12-07');
+        pushToast('success', 'Restored Bhagwati Tiles 07-12-2026 PDF dataset to Live Cloud.');
+      } catch (err) {
+        pushToast('error', err instanceof Error ? err.message : 'Restore failed.');
+      }
+      return;
+    }
     await restoreSampleBhagwatiDataApi(currentUser);
     await loadBootstrap(currentUser, sessionToken, syncConfig);
     setSelectedDate('2026-12-07');
@@ -864,10 +1498,17 @@ export default function App() {
     if (!currentUser) return;
     setBusyUserId(user.userId);
     try {
+      if (authMode === 'firebase') {
+        await updateCloudUserStatus(currentUser, user.userId, 'ACTIVE', role);
+        pushToast('success', `Approved ${user.name} as ${role}.`);
+        return;
+      }
       const res = await updateUserStatusApi(syncConfig, sessionToken, currentUser, user.userId, 'ACTIVE', role);
       if (!res.ok) return pushToast('error', res.error || 'Failed.');
       await loadBootstrap(currentUser, sessionToken, syncConfig);
       pushToast('success', `Approved ${user.name} as ${role}.`);
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : 'Failed.');
     } finally {
       setBusyUserId(null);
     }
@@ -877,10 +1518,17 @@ export default function App() {
     if (!currentUser) return;
     setBusyUserId(user.userId);
     try {
+      if (authMode === 'firebase') {
+        await updateCloudUserStatus(currentUser, user.userId, status);
+        pushToast('success', `${user.name} marked ${status}.`);
+        return;
+      }
       const res = await updateUserStatusApi(syncConfig, sessionToken, currentUser, user.userId, status);
       if (!res.ok) return pushToast('error', res.error || 'Failed.');
       await loadBootstrap(currentUser, sessionToken, syncConfig);
       pushToast('success', `${user.name} marked ${status}.`);
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : 'Failed.');
     } finally {
       setBusyUserId(null);
     }
@@ -890,10 +1538,17 @@ export default function App() {
     if (!currentUser) return;
     setBusyUserId(user.userId);
     try {
+      if (authMode === 'firebase') {
+        await updateCloudUserRole(currentUser, user.userId, role);
+        pushToast('success', `${user.name} role changed to ${role}.`);
+        return;
+      }
       const res = await updateUserRoleApi(syncConfig, sessionToken, currentUser, user.userId, role);
       if (!res.ok) return pushToast('error', res.error || 'Failed.');
       await loadBootstrap(currentUser, sessionToken, syncConfig);
       pushToast('success', `${user.name} role changed to ${role}.`);
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : 'Failed.');
     } finally {
       setBusyUserId(null);
     }
@@ -901,6 +1556,11 @@ export default function App() {
 
   const handleResetPin = async (newPin: string) => {
     if (!currentUser || !resetPinUser) return;
+    if (authMode === 'firebase') {
+      setResetPinUser(null);
+      pushToast('info', 'Firebase Cloud users sign in directly with Google (no PIN needed).');
+      return;
+    }
     const res = await resetUserPinApi(syncConfig, sessionToken, currentUser, resetPinUser.userId, newPin);
     if (!res.ok) return pushToast('error', res.error || 'Failed.');
     setResetPinUser(null);
@@ -910,6 +1570,16 @@ export default function App() {
 
   const handleConfirmRejectUser = async () => {
     if (!currentUser || !rejectUser) return;
+    if (authMode === 'firebase') {
+      try {
+        await deleteCloudUser(currentUser, rejectUser.userId);
+        setRejectUser(null);
+        pushToast('success', 'User request removed.');
+      } catch (err) {
+        pushToast('error', err instanceof Error ? err.message : 'Failed.');
+      }
+      return;
+    }
     const res = await deleteUserApi(syncConfig, sessionToken, currentUser, rejectUser.userId);
     if (!res.ok) return pushToast('error', res.error || 'Failed.');
     setRejectUser(null);
@@ -932,6 +1602,12 @@ export default function App() {
         <LoginGate
           config={syncConfig}
           darkMode={darkMode}
+          cloudAuthBusy={cloudAuthBusy}
+          cloudPendingUser={cloudPendingUser}
+          cloudBlocked={cloudBlocked}
+          onGoogleCloudLogin={handleGoogleCloudLogin}
+          onRefreshCloudStatus={handleRefreshCloudStatus}
+          onClearCloudStatus={handleClearCloudStatus}
           onToggleDark={() => setDarkMode((d) => !d)}
           onAuthenticated={handleAuthenticated}
           onOpenSyncSetup={() => setSyncModalOpen(true)}
@@ -977,7 +1653,7 @@ export default function App() {
         followupsDueCount={followupsDueCount}
         openArCount={openArCount}
         collectionsCount={collectionLogs.length}
-        isLiveSheets={isLive || isGoogleBackupLive}
+        isLiveSheets={authMode === 'firebase' || isLive || isGoogleBackupLive}
         darkMode={darkMode}
         mobileOpen={mobileMenuOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}
@@ -1010,9 +1686,18 @@ export default function App() {
 
           <div className="flex items-center gap-2.5 shrink-0">
             <span className="hidden xl:inline text-xs text-slate-500 dark:text-slate-400 whitespace-nowrap">
-              {isGoogleBackupLive ? 'Sheet Backup Live' : isLive ? 'Live Google Sheet' : 'Local Mode'} ·{' '}
+              {authMode === 'firebase'
+                ? isGoogleBackupLive
+                  ? 'Live Cloud + Sheet'
+                  : 'Live Firebase Cloud'
+                : isGoogleBackupLive
+                ? 'Sheet Backup Live'
+                : isLive
+                ? 'Live Google Sheet'
+                : 'Local Mode'}{' '}
+              ·{' '}
               <span className="font-mono">
-                {syncConfig.lastSyncedAt ? formatDateTime(syncConfig.lastSyncedAt) : 'Not synced'}
+                {syncConfig.lastSyncedAt ? formatDateTime(syncConfig.lastSyncedAt) : 'Live'}
               </span>
             </span>
 
@@ -1020,23 +1705,35 @@ export default function App() {
               type="button"
               onClick={() => setSyncModalOpen(true)}
               className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border cursor-pointer whitespace-nowrap shrink-0 transition-colors ${
-                isGoogleBackupLive || isLive
+                authMode === 'firebase' || isGoogleBackupLive || isLive
                   ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20'
                   : 'border-indigo-500/40 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-500/20'
               }`}
             >
-              {isGoogleBackupLive || isLive ? (
+              {authMode === 'firebase' || isGoogleBackupLive || isLive ? (
                 <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0" />
               ) : (
                 <Cloud className="w-3.5 h-3.5 shrink-0" />
               )}
-              {isGoogleBackupLive || isLive ? 'Sheet Sync Live' : 'Sheet Sync'}
+              {authMode === 'firebase'
+                ? isGoogleBackupLive
+                  ? 'Cloud + Sheet'
+                  : 'Live Cloud'
+                : isGoogleBackupLive || isLive
+                ? 'Sheet Sync Live'
+                : 'Sheet Sync'}
             </button>
 
             <button
               type="button"
               disabled={loading}
-              onClick={() => loadBootstrap(currentUser, sessionToken, syncConfig, true)}
+              onClick={() => {
+                if (authMode === 'firebase') {
+                  pushToast('success', 'Connected live to Firebase Cloud (auto-synced in real time).');
+                } else {
+                  void loadBootstrap(currentUser, sessionToken, syncConfig, true);
+                }
+              }}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0E1626] text-slate-700 dark:text-slate-200 hover:bg-slate-800/60 cursor-pointer disabled:opacity-60 whitespace-nowrap shrink-0"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
@@ -1070,6 +1767,35 @@ export default function App() {
         </div>
 
         <main className="flex-1 p-4 sm:p-6 lg:p-7 max-w-[1600px] w-full mx-auto print-full">
+          {authMode === 'firebase' &&
+            currentUser.role === 'ADMIN' &&
+            cloudLoaded &&
+            daySheets.length === 0 && (
+              <div className="mb-4 p-4 rounded-xl border border-emerald-500/40 bg-emerald-950/30 flex flex-wrap items-center justify-between gap-3 no-print">
+                <div className="min-w-0">
+                  <p className="text-sm font-semibold text-emerald-200">
+                    Firebase Cloud is empty — upload your existing register data
+                  </p>
+                  <p className="text-xs text-emerald-300/80 mt-0.5">
+                    One click uploads your local Daily Cash Sheets, AR Pending list, Follow-Ups &amp; Collections to shared free Firebase Cloud so all team devices see them live.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={uploadingCloud}
+                  onClick={handleUploadLocalToCloud}
+                  className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white cursor-pointer disabled:opacity-60 whitespace-nowrap"
+                >
+                  {uploadingCloud ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Upload className="w-4 h-4" />
+                  )}
+                  {uploadingCloud ? 'Uploading...' : 'Upload Existing Data to Cloud'}
+                </button>
+              </div>
+            )}
+
           {safeTab === 'register' && (
             <DailyRegisterView
               role={currentUser.role}
@@ -1080,7 +1806,7 @@ export default function App() {
               monthlySummaries={monthlySummaries}
               selectedDate={selectedDate}
               saving={savingSheet}
-              isLiveSheets={isLive || isGoogleBackupLive}
+              isLiveSheets={authMode === 'firebase' || isLive || isGoogleBackupLive}
               onSelectDate={setSelectedDate}
               onSaveDaySheet={handleSaveDaySheet}
               onCreateDateSheet={handleCreateDateSheet}
@@ -1165,7 +1891,7 @@ export default function App() {
 
           {safeTab === 'danger' && currentUser.role === 'ADMIN' && (
             <DangerZoneView
-              isLiveSheets={isLive || isGoogleBackupLive}
+              isLiveSheets={authMode === 'firebase' || isLive || isGoogleBackupLive}
               daySheets={daySheets}
               monthlySummaries={monthlySummaries}
               onDeleteDay={handleDeleteDay}
@@ -1218,7 +1944,13 @@ export default function App() {
           onGoogleRestoreAll={handleGoogleRestoreAll}
           onClose={() => setSyncModalOpen(false)}
           onSaveConfig={handleSaveConfig}
-          onSyncNow={() => loadBootstrap(currentUser, sessionToken, syncConfig, true)}
+          onSyncNow={() => {
+            if (authMode === 'firebase') {
+              pushToast('success', 'Live Firebase Cloud is already auto-synced in real time.');
+              return Promise.resolve();
+            }
+            return loadBootstrap(currentUser, sessionToken, syncConfig, true);
+          }}
           onPushAll={handlePushAllToSheets}
         />
       )}

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Plus,
   CalendarPlus,
@@ -94,6 +94,84 @@ export const DailyRegisterView: React.FC<DailyRegisterViewProps> = ({
   const [showCreateBox, setShowCreateBox] = useState(false);
   const [carryForward, setCarryForward] = useState(true);
   const [dirtySheet, setDirtySheet] = useState<DailyCashSheet | null>(null);
+  const [autoSaving, setAutoSaving] = useState(false);
+  const [lastAutoSavedAt, setLastAutoSavedAt] = useState<string | null>(null);
+
+  const dirtySheetRef = useRef<DailyCashSheet | null>(null);
+  const onSaveRef = useRef(onSaveDaySheet);
+  const autoSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const canWriteRef = useRef(canWrite);
+
+  useEffect(() => {
+    dirtySheetRef.current = dirtySheet;
+  }, [dirtySheet]);
+
+  useEffect(() => {
+    onSaveRef.current = onSaveDaySheet;
+  }, [onSaveDaySheet]);
+
+  useEffect(() => {
+    canWriteRef.current = canWrite;
+  }, [canWrite]);
+
+  const flushDirtySheet = useCallback(async (showToast = false) => {
+    if (autoSaveTimerRef.current) {
+      clearTimeout(autoSaveTimerRef.current);
+      autoSaveTimerRef.current = null;
+    }
+    const pending = dirtySheetRef.current;
+    if (!pending || !canWriteRef.current) return;
+    if (!showToast) setAutoSaving(true);
+    try {
+      await onSaveRef.current(pending, showToast);
+      setLastAutoSavedAt(new Date().toISOString());
+      setDirtySheet((current) => {
+        if (current && current.date === pending.date && current.updatedAt === pending.updatedAt) {
+          return null;
+        }
+        return current;
+      });
+    } finally {
+      if (!showToast) setAutoSaving(false);
+    }
+  }, []);
+
+  // Debounced auto-save: save automatically ~900ms after the user edits any cell/row
+  useEffect(() => {
+    if (!dirtySheet || !canWrite) return;
+    if (autoSaveTimerRef.current) {
+      clearTimeout(autoSaveTimerRef.current);
+    }
+    autoSaveTimerRef.current = setTimeout(() => {
+      void flushDirtySheet(false);
+    }, 900);
+    return () => {
+      if (autoSaveTimerRef.current) {
+        clearTimeout(autoSaveTimerRef.current);
+        autoSaveTimerRef.current = null;
+      }
+    };
+  }, [dirtySheet, canWrite, flushDirtySheet]);
+
+  // Flush unsaved edits when switching sidebar tabs (unmount) or hiding the browser tab (mobile)
+  useEffect(() => {
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden' && dirtySheetRef.current && canWriteRef.current) {
+        void onSaveRef.current(dirtySheetRef.current, false);
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      if (autoSaveTimerRef.current) {
+        clearTimeout(autoSaveTimerRef.current);
+        autoSaveTimerRef.current = null;
+      }
+      if (dirtySheetRef.current && canWriteRef.current) {
+        void onSaveRef.current(dirtySheetRef.current, false);
+      }
+    };
+  }, []);
 
   const activeSheet = useMemo(() => {
     if (dirtySheet && dirtySheet.date === selectedDate) return dirtySheet;
@@ -193,11 +271,16 @@ export const DailyRegisterView: React.FC<DailyRegisterViewProps> = ({
 
   const handleSave = async () => {
     if (!activeSheet) return;
-    await onSaveDaySheet(activeSheet, true);
-    setDirtySheet(null);
+    if (dirtySheetRef.current) {
+      await flushDirtySheet(true);
+    } else {
+      await onSaveDaySheet(activeSheet, true);
+      setLastAutoSavedAt(new Date().toISOString());
+    }
   };
 
   const handleQuickNextDay = async () => {
+    await flushDirtySheet(false);
     const baseDate = activeSheet?.date || todayIso();
     let candidate = addDaysIso(baseDate, 1);
     const existing = new Set(daySheets.map((s) => s.date));
@@ -214,6 +297,7 @@ export const DailyRegisterView: React.FC<DailyRegisterViewProps> = ({
   const handleCreateCustomDate = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newDatePicker) return;
+    await flushDirtySheet(false);
     const carry = carryForward && totals ? Math.max(0, totals.netCash) : 0;
     await onCreateDateSheet(newDatePicker, carry);
     setDirtySheet(null);
@@ -343,10 +427,11 @@ export const DailyRegisterView: React.FC<DailyRegisterViewProps> = ({
             <select
               aria-label="Select date sheet"
               value={activeSheet?.date || ''}
-              onChange={(e) => {
-                setDirtySheet(null);
-                onSelectDate(e.target.value);
-                setSelectedMonth(e.target.value.slice(0, 7));
+              onChange={async (e) => {
+                const nextDate = e.target.value;
+                await flushDirtySheet(false);
+                onSelectDate(nextDate);
+                setSelectedMonth(nextDate.slice(0, 7));
               }}
               className="px-3 py-2 text-xs font-mono font-medium rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0E1626] text-slate-900 dark:text-slate-100"
             >
@@ -571,27 +656,29 @@ export const DailyRegisterView: React.FC<DailyRegisterViewProps> = ({
                 </button>
                 <button
                   type="button"
-                  disabled={saving || !hasUnsaved}
+                  disabled={saving || autoSaving || !hasUnsaved}
                   onClick={handleSave}
-                  className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer disabled:opacity-50 ${
+                  className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer disabled:opacity-75 ${
                     hasUnsaved
                       ? 'bg-blue-600 hover:bg-blue-500 text-white'
                       : 'bg-emerald-950/60 text-emerald-300 border border-emerald-800/70'
                   }`}
                 >
-                  {saving ? (
+                  {saving || autoSaving ? (
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
                   ) : hasUnsaved ? (
                     <Save className="w-3.5 h-3.5" />
                   ) : (
                     <Check className="w-3.5 h-3.5" />
                   )}
-                  {saving
-                    ? 'Syncing...'
+                  {saving || autoSaving
+                    ? 'Auto-saving...'
                     : hasUnsaved
                     ? isLiveSheets
-                      ? 'Save & Sync Sheet'
+                      ? 'Save & Sync Now'
                       : 'Save Changes'
+                    : lastAutoSavedAt
+                    ? 'Auto-Saved'
                     : 'All Saved'}
                 </button>
               </div>
