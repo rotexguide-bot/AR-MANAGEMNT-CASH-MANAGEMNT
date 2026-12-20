@@ -1,0 +1,6 @@
+{
+  "name": "KhataFlow — AR Ageing & Cash Tracker",
+  "description": "Enterprise AR ageing, cash management, and WhatsApp recovery tracker for Indian businesses with Google Sheets backend and strict admin-controlled RBAC.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
